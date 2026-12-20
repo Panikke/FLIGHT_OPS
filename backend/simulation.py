@@ -581,12 +581,19 @@ def _required_crew_for(ac_type: str, block_min: int) -> dict:
 def new_game(scenario: str = "free_play", seed: int | None = None) -> dict:
     """Create a fresh game state.
     scenario: 'free_play' (open-ended), 'survive_7' (7-day fixed-seed
-    challenge), or 'planner_28' (28-day pre-operations planning desk).
+    challenge), 'planner_28' (28-day pre-operations planning desk), or
+    'first_recovery' (prepared aircraft recovery exercise).
     seed: explicit override for the RNG, for deterministic tests. Real
     gameplay never passes this — free_play's OS-entropy reseed (a real
     player's game must not be reproducible/gameable) and survive_7's fixed
     leaderboard seed are both untouched when it's left as None.
     """
+    if scenario == "first_recovery":
+        return _new_first_recovery()
+    return _new_game(scenario, seed)
+
+
+def _new_game(scenario: str, seed: int | None = None, day_start_iso: str | None = None) -> dict:
     is_challenge = scenario == "survive_7"
     is_planner_mode = scenario == "planner_28"
     if seed is not None:
@@ -598,12 +605,12 @@ def new_game(scenario: str = "free_play", seed: int | None = None) -> dict:
         random.seed()
     # Day clock anchored at 04:00 UTC today
     today = datetime.now(timezone.utc).replace(hour=4, minute=0, second=0, microsecond=0)
-    day_start_iso = today.isoformat()
+    day_start_iso = day_start_iso or today.isoformat()
     crew = _generate_crew()
     fleet = copy.deepcopy(FLEET)
     for ac in fleet:
         _schedule_c_check(ac, 0, C_CHECK_INITIAL_STAGGER_DAYS)
-    flights = _generate_day_flights(day_start_iso, fleet, day_number=1)
+    flights = [] if scenario == "first_recovery" else _generate_day_flights(day_start_iso, fleet, day_number=1)
 
     # Mark some crew as standby pool, some on rest
     random.shuffle(crew)
@@ -679,6 +686,58 @@ def new_game(scenario: str = "free_play", seed: int | None = None) -> dict:
     return state
 
 
+def _new_first_recovery(day_start: str | None = None) -> dict:
+    """Prepare a repeatable Heathrow ground incident without consuming other games' RNG."""
+    random_state = random.getstate()
+    try:
+        state = _new_game("first_recovery", seed=20261220, day_start_iso=day_start)
+        state["fleet"] = [ac for ac in state["fleet"] if ac["reg"] in {"G-EAGA", "G-EAGB", "G-EAGE"}]
+        tails = {ac["reg"]: ac for ac in state["fleet"]}
+        for fnum, destination, pax, reg, departure in (
+            (210, "AMS", (168, 155), "G-EAGA", 180),
+            (310, "CDG", (164, 148), "G-EAGB", 190),
+        ):
+            pairing_id = _hash_id("PAIR")
+            block = _route_block_min("LHR", destination)
+            for sector, (origin, dest, offset) in enumerate((
+                ("LHR", destination, departure),
+                (destination, "LHR", departure + block + 60),
+            )):
+                std = _add_minutes_to_clock(state["day_start"], offset)
+                sta = _add_minutes_to_clock(std, block)
+                flight = _make_flight(fnum + sector, origin, dest, std, sta, block, tails[reg], pairing_id)
+                flight["pax_count"] = pax[sector]
+                state["flights"].append(flight)
+
+        state["flights"].sort(key=lambda flight: flight["std"])
+        auto_roster(state)
+        state["phase"] = "OPS"
+        state["clock"] = _add_minutes_to_clock(state["day_start"], 120)
+        flight = state["flights"][0]
+        reason = "Maintenance has grounded G-EAGA at Heathrow after a hydraulic fault during pre-departure checks."
+        _ground_aircraft(state, flight["aircraft_reg"], reason, state["clock"])
+        flight["status"] = "delayed"
+        flight["delay_min"] = 25
+        meta = INCIDENT_META["TECH"]
+        incident = {
+            "id": _hash_id("INC"), "type": "TECH", "severity": "major",
+            "description": reason, "raised_at": state["clock"],
+            "flight_id": flight["id"], "flight_callsign": flight["callsign"],
+            "status": "open", "resolution": None,
+            "options": _recovery_options_for(state, flight, "TECH", "major"),
+            "reported_by": meta["desk"], "delay_code": meta["delay_code"],
+            "escalated": False, "requires_aircraft_decision": True,
+            "grounded_reg": flight["aircraft_reg"],
+        }
+        state["incidents"].append(incident)
+        state["first_recovery"] = {"incident_id": incident["id"]}
+        _log_cascade(state, propagate_reactionary_delays(state), "initial grounding", flight["pairing_id"])
+        _recompute_kpis(state)
+        return state
+    finally:
+        random.setstate(random_state)
+
+
 # ------------------- Multi-day campaign ------------------- #
 
 def _final_grade(ck: dict) -> dict:
@@ -709,6 +768,9 @@ def advance_to_next_day(state: dict) -> dict:
     If is_challenge and current day == total_days: finalize the campaign instead
     (no further day generated; set campaign_complete and final_grade).
     """
+    if state.get("first_recovery"):
+        return {"ok": False, "reason": "First Recovery is a single exercise."}
+
     # Capture today
     day_kpis = dict(state["kpis"])
     ck = state.setdefault("campaign_kpis", {
@@ -3173,6 +3235,13 @@ def check_reset_to_zero(state: dict, pairing_ids: list[str]) -> list[dict]:
     incident cancellation, this isn't gated on an open incident at all —
     it's a standing option any time the network is going bad enough that
     resyncing the whole fleet beats digging out pairing by pairing."""
+    if state.get("first_recovery"):
+        return [{
+            "code": "RTZ_EXERCISE", "severity": "critical",
+            "message": "Use the incident's cancellation option to record a decision in this exercise.",
+            "rule_ref": "First Recovery",
+        }]
+
     warnings: list[dict] = []
     if not pairing_ids:
         warnings.append({
@@ -3673,10 +3742,8 @@ def release_superseded_aircraft_decisions(state: dict) -> list[dict]:
 def is_clock_paused(state: dict) -> bool:
     """Compatibility indicator for an unresolved grounded-aircraft decision.
 
-    The name is retained for saved-game/API compatibility. The clock no longer
-    freezes for this condition: the affected rotation holds while the rest of
-    the operation keeps moving. Callers that need to describe the condition
-    should treat this as ``grounded decision pending``, not a transport lock.
+    In campaigns the affected rotation holds while the rest of the operation
+    keeps moving. First Recovery pauses for its guided decision.
     """
     return any(
         i["status"] == "open" and i.get("requires_aircraft_decision")
@@ -3767,6 +3834,15 @@ def tick(state: dict, minutes: int = 30) -> dict:
     # Close out a grounding decision whose rotation has gone. The decision is
     # still retained for the debrief, but it cannot keep appearing as live work.
     superseded = release_superseded_aircraft_decisions(state)
+    recovery = state.get("first_recovery")
+    if recovery and any(
+        inc["id"] == recovery["incident_id"] and inc["status"] == "open"
+        for inc in state["incidents"]
+    ):
+        return {
+            "ok": True, "paused": True, "clock": state["clock"],
+            "blocking_incidents": [recovery["incident_id"]], "new_incidents": [],
+        }
     state["tick_count"] += 1
     clock = datetime.fromisoformat(state["clock"]) + timedelta(minutes=minutes)
     state["clock"] = clock.isoformat()
@@ -3860,7 +3936,7 @@ def tick(state: dict, minutes: int = 30) -> dict:
         rate_mult = 1.0
         type_weight_mult = {}
     lam = BASE_INCIDENT_RATE_PER_HOUR * rate_mult * (minutes / 60.0)
-    n = _poisson_sample(lam)
+    n = 0 if state.get("first_recovery") else _poisson_sample(lam)
     for _ in range(n):
         adj_weights = [
             i[1] * type_weight_mult.get(i[0], 1.0)
@@ -5248,6 +5324,13 @@ def restart_day(state: dict) -> dict:
     cleared, decisions wiped, flight delays/status reset, KPIs reset to fresh.
     The roster (crew assignments to flights) is preserved.
     """
+    if state.get("first_recovery"):
+        retry = _new_first_recovery(day_start=state["day_start"])
+        retry.update(id=state["id"], created_at=state["created_at"])
+        state.clear()
+        state.update(retry)
+        return {"ok": True, "clock": state["clock"]}
+
     state["clock"] = state["day_start"]
     state["incidents"] = []
     state["decisions_log"] = []
@@ -5307,6 +5390,11 @@ def restart_day(state: dict) -> dict:
 
 
 def end_day(state: dict) -> dict:
+    if state.get("first_recovery"):
+        incident_id = state["first_recovery"]["incident_id"]
+        if not any(i["id"] == incident_id and i["status"] == "resolved" for i in state["incidents"]):
+            return {"ok": False, "reason": "Resolve the grounded aircraft before ending the exercise."}
+        state["campaign_complete"] = True
     state["phase"] = "DEBRIEF"
     _recompute_kpis(state)
     open_inc = [i for i in state["incidents"] if i["status"] == "open"]

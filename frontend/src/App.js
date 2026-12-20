@@ -21,13 +21,41 @@ import ProblemMonitor from "./components/ProblemMonitor";
 import CrewDisposition from "./components/views/CrewDisposition";
 import LiveOcc from "./components/views/LiveOcc";
 import FlightAssignmentDesk from "./components/views/FlightAssignmentDesk";
+import RecoveryBrief from "./components/RecoveryBrief";
 
 const STORAGE_KEY = "egw_occ_game_id";
+const SAVE_MISSING = "The previous duty could not be found. You can start a new duty.";
+const SAVE_UNAVAILABLE = "Could not load your saved duty. Try Resume campaign again.";
+
+function savedGameId() {
+    try {
+        return localStorage.getItem(STORAGE_KEY);
+    } catch {
+        return null;
+    }
+}
+
+function rememberGame(id) {
+    try {
+        if (id) localStorage.setItem(STORAGE_KEY, id);
+        else localStorage.removeItem(STORAGE_KEY);
+    } catch {
+        // The current duty can still be played with browser storage disabled.
+    }
+}
+
+function initialView(game) {
+    if (game.phase === "DEBRIEF") return "debrief";
+    if (game.phase === "OPS") return game.first_recovery ? "incidents" : "live-occ";
+    return game.is_planner_mode ? "calendar" : "roster";
+}
 
 function App() {
     const [state, setState] = useState(null);
     const [view, setView] = useState("roster");
     const [loading, setLoading] = useState(false);
+    const [restoring, setRestoring] = useState(() => Boolean(savedGameId()));
+    const [menuError, setMenuError] = useState("");
     const [assignTarget, setAssignTarget] = useState(null);
     const [ticking, setTicking] = useState(false);
     const [advisorBusy, setAdvisorBusy] = useState(false);
@@ -40,23 +68,25 @@ function App() {
 
     // Restore prior session if exists
     useEffect(() => {
-        const id = localStorage.getItem(STORAGE_KEY);
-        if (id) {
-            api.getState(id)
-                .then((s) => {
-                    setState(s);
-                    setView(
-                        s.phase === "DEBRIEF"
-                            ? "debrief"
-                            : s.phase === "OPS"
-                            ? "live-occ"
-                            : s.is_planner_mode
-                            ? "calendar"
-                            : "roster"
-                    );
-                })
-                .catch(() => localStorage.removeItem(STORAGE_KEY));
-        }
+        const id = savedGameId();
+        if (!id) return;
+        let active = true;
+        api.getState(id)
+            .then((game) => {
+                if (!active) return;
+                setState(game);
+                setView(initialView(game));
+            })
+            .catch((error) => {
+                if (!active) return;
+                const missing = error.response?.status === 404;
+                if (missing) rememberGame(null);
+                setMenuError(missing ? SAVE_MISSING : SAVE_UNAVAILABLE);
+            })
+            .finally(() => {
+                if (active) setRestoring(false);
+            });
+        return () => { active = false; };
     }, []);
 
     useEffect(() => {
@@ -73,23 +103,31 @@ function App() {
 
     async function startNew(scenario = "free_play") {
         setLoading(true);
+        setMenuError("");
         try {
             const s = await api.newGame(scenario);
+            rememberGame(s.id);
             setState(s);
-            localStorage.setItem(STORAGE_KEY, s.id);
-            setView(scenario === "planner_28" ? "calendar" : "roster");
+            setView(initialView(s));
+        } catch {
+            setMenuError("Could not start duty. Check that the game server is running and try again.");
         } finally {
             setLoading(false);
         }
     }
 
     async function tick(minutes) {
-        if (!state?.id || state.phase !== "OPS" || tickInFlight.current) return;
+        if (!state?.id || state.phase !== "OPS" || recoveryPaused || tickInFlight.current) return;
         tickInFlight.current = true;
         setTicking(true);
         try {
             const res = await api.tick(state.id, minutes);
             await refresh();
+            if (res.paused && state.first_recovery) {
+                setPlaying(false);
+                setView("incidents");
+                return;
+            }
             const parts = [];
             if (res.new_incidents?.length) parts.push(`${res.new_incidents.length} new incident(s)`);
             if (res.escalations?.length)
@@ -113,10 +151,13 @@ function App() {
     const groundedDecisionCount = state?.incidents?.filter(
         (i) => i.status === "open" && i.requires_aircraft_decision
     ).length || 0;
+    const recovery = state?.incidents?.find((incident) => incident.id === state.first_recovery?.incident_id);
+
+    const recoveryPaused = recovery?.status === "open";
 
     // Auto-advance loop while playing
     useEffect(() => {
-        if (!playing || state?.phase !== "OPS") return;
+        if (!playing || state?.phase !== "OPS" || recoveryPaused) return;
         const SPEED_MAP = {
             1: { interval: 1500, minutes: 5 },     // 5 sim min / 1.5s   = 200×
             2: { interval: 1200, minutes: 15 },    // 15 sim min / 1.2s  = 750×
@@ -136,7 +177,7 @@ function App() {
             clearInterval(t);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [playing, speed, state?.phase, state?.id]);
+    }, [playing, speed, state?.phase, state?.id, recoveryPaused]);
 
     // Keyboard accelerators. Real ops desks are driven from the keyboard;
     // every frequent action here was mouse-only. Inert while typing or while
@@ -144,7 +185,7 @@ function App() {
     const hotkeys = useMemo(
         () => ({
             " ": () => {
-                if (state?.phase === "OPS") setPlaying((p) => !p);
+                if (state?.phase === "OPS" && !recoveryPaused) setPlaying((p) => !p);
             },
             "[": () => {
                 if (state?.phase === "OPS") tick(15);
@@ -155,7 +196,7 @@ function App() {
             ...Object.fromEntries(NAV.map((n) => [n.key, () => setView(n.id)])),
         }),
         // eslint-disable-next-line react-hooks/exhaustive-deps
-        [state?.phase]
+        [state?.phase, state?.id, recoveryPaused]
     );
     useHotkeys(hotkeys);
 
@@ -171,23 +212,40 @@ function App() {
                     ` vs best ${g.best_choice} ($${(g.best_impact_usd / 1000).toFixed(0)}k)`
             );
         }
+        return res;
     }
 
     async function endDay() {
-        await api.endDay(state.id);
-        await refresh();
-        setView("debrief");
+        setPlaying(false);
+        try {
+            const result = await api.endDay(state.id);
+            if (result?.ok === false) {
+                setToast(result.reason || "Finish the outstanding decision before ending duty.");
+                return;
+            }
+            await refresh();
+            setView("debrief");
+            setToast(null);
+        } catch {
+            setToast("Could not end duty. Try again.");
+        }
     }
 
     async function restartDay() {
         if (!state?.id) return;
-        // Optional confirmation
-        if (!window.confirm("RESTART DAY — clock back to 04:00Z, incidents and decisions cleared. Roster kept. Continue?")) return;
+        const prompt = recovery
+            ? "Restart First Recovery? This resets the scenario and discards the current decision."
+            : "RESTART DAY — clock back to 04:00Z, incidents and decisions cleared. Roster kept. Continue?";
+        if (!window.confirm(prompt)) return;
         setPlaying(false);
-        await api.restartDay(state.id);
-        await refresh();
-        setView("live-occ");
-        setToast("▶ DAY RESTARTED · clock back to 04:00Z");
+        try {
+            await api.restartDay(state.id);
+            await refresh();
+            setView(recovery ? "incidents" : "live-occ");
+            setToast(recovery ? "First Recovery restarted." : "▶ DAY RESTARTED · clock back to 04:00Z");
+        } catch {
+            setToast("Could not restart duty. Try again.");
+        }
     }
 
     async function startDay() {
@@ -217,7 +275,7 @@ function App() {
     }
 
     async function newGame() {
-        localStorage.removeItem(STORAGE_KEY);
+        rememberGame(null);
         setState(null);
     }
 
@@ -232,14 +290,20 @@ function App() {
     }
 
     async function resumeGame() {
-        const id = localStorage.getItem(STORAGE_KEY);
+        const id = savedGameId();
         if (!id) return;
+        setRestoring(true);
+        setMenuError("");
         try {
             const s = await api.getState(id);
             setState(s);
-            setView(s.phase === "DEBRIEF" ? "debrief" : s.phase === "OPS" ? "live-occ" : s.is_planner_mode ? "calendar" : "roster");
-        } catch {
-            localStorage.removeItem(STORAGE_KEY);
+            setView(initialView(s));
+        } catch (error) {
+            const missing = error.response?.status === 404;
+            if (missing) rememberGame(null);
+            setMenuError(missing ? SAVE_MISSING : SAVE_UNAVAILABLE);
+        } finally {
+            setRestoring(false);
         }
     }
 
@@ -265,7 +329,7 @@ function App() {
     if (!state) {
         return (
             <div className="App">
-                <BootScreen onContinue={startNew} loading={loading} onResume={resumeGame} />
+                <BootScreen onContinue={startNew} loading={loading} onResume={resumeGame} restoring={restoring} error={menuError} />
             </div>
         );
     }
@@ -278,6 +342,21 @@ function App() {
     }).length;
 
     const showView = state.phase === "DEBRIEF" ? "debrief" : view;
+
+    if (recovery && showView === "debrief") {
+        return (
+            <div className="App">
+                <RecoveryBrief
+                    incident={recovery}
+                    flights={state.flights}
+                    view={showView}
+                    onRetry={restartDay}
+                    onMenu={exitToMenu}
+                />
+                {toast && <div role="status" className="fixed bottom-6 right-6 panel p-3">{toast}</div>}
+            </div>
+        );
+    }
 
     return (
         <div className="App">
@@ -293,6 +372,7 @@ function App() {
                 onTogglePlay={() => setPlaying((p) => !p)}
                 onChangeSpeed={(s) => setSpeed(s)}
                 groundedDecisionCount={groundedDecisionCount}
+                recovery={recovery}
             />
             <div className="flex-1 flex overflow-hidden">
                 <Sidebar
@@ -304,6 +384,15 @@ function App() {
                     onExitToMenu={exitToMenu}
                 />
                 <div className="flex-1 overflow-hidden flex flex-col">
+                    {recovery && showView !== "debrief" && (
+                        <RecoveryBrief
+                            incident={recovery}
+                            flights={state.flights}
+                            view={showView}
+                            onSelect={setView}
+                            onDebrief={endDay}
+                        />
+                    )}
                     {state.phase === "OPS" && (
                         <ProblemMonitor state={state} onOpenCrew={() => setView("disposition")} />
                     )}
