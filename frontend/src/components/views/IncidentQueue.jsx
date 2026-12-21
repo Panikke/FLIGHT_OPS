@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 
 const KIND_LABEL = {
     CREW_SICK: "CREW SICKNESS",
@@ -13,7 +13,7 @@ const DEFAULT_ESCALATION_MIN = 60;
 
 /** Minutes until an untouched incident escalates, or null once it already has. */
 function minutesToEscalation(inc, state) {
-    if (inc.status !== "open" || inc.escalated || !inc.raised_at) return null;
+    if (inc.status !== "open" || inc.escalated || inc.requires_aircraft_decision || !inc.raised_at) return null;
     const limit = state.config?.escalation_after_min ?? DEFAULT_ESCALATION_MIN;
     const elapsed = (new Date(state.clock) - new Date(inc.raised_at)) / 60000;
     return Math.max(0, Math.round(limit - elapsed));
@@ -42,6 +42,7 @@ export default function IncidentQueue({ state, onResolve, onAskAdvisor, onOpenAi
             return ga - gb || ta - tb;
         });
     const blocking = state.incidents.filter((i) => i.status === "open" && i.requires_aircraft_decision);
+    const exercisePaused = blocking.some((incident) => incident.id === state.first_recovery?.incident_id);
 
     return (
         <div className="h-full flex flex-col" data-testid="incident-queue">
@@ -65,13 +66,13 @@ export default function IncidentQueue({ state, onResolve, onAskAdvisor, onOpenAi
             {blocking.length > 0 && (
                 <div
                     className="px-4 py-3 border-b border-[var(--status-critical)] bg-[var(--status-critical)]/10 flex items-center gap-3 flex-wrap"
-                    data-testid="aog-pressure-banner"
+                    data-testid={exercisePaused ? "clock-paused-banner" : "aog-pressure-banner"}
                 >
-                    <span className="badge t-crit">⛔ CLOCK RUNNING · AOG PRESSURE</span>
+                    <span className="badge t-crit">{exercisePaused ? "⛔ EXERCISE CLOCK PAUSED" : "⛔ CLOCK RUNNING · AOG PRESSURE"}</span>
                     <span className="text-sm">
-                        {blocking.length} grounded aircraft awaiting a decision — reassign a real tail via
-                        Aircraft Control, cancel the rotation, or accept delay while Maintenance works. Other
-                        rotations continue and their downstream exposure remains live.
+                        {blocking.length} grounded {blocking.length === 1 ? "aircraft is" : "aircraft are"} awaiting a decision.
+                        Compare replacement tails in Aircraft Control or review cancellation in this queue.
+                        {!exercisePaused && " Waiting for Maintenance can add delay to downstream flights while other rotations continue."}
                     </span>
                     <button className="btn btn-primary ml-auto" onClick={onOpenAircraftControl}>
                         ▸ OPEN AIRCRAFT CONTROL
@@ -81,7 +82,8 @@ export default function IncidentQueue({ state, onResolve, onAskAdvisor, onOpenAi
             <div className="flex-1 scroll-area">
                 {incs.length === 0 && (
                     <div className="p-6 t-muted font-mono-jb text-xs" data-testid="no-incidents">
-                        [SYS] No {filter.toLowerCase()} incidents. Advance the clock to spawn disruptions.
+                        [SYS] No {filter.toLowerCase()} incidents.
+                        {filter !== "RESOLVED" && !state.first_recovery && " Advance the clock to spawn disruptions."}
                     </div>
                 )}
                 {incs.map((i) => (
@@ -121,14 +123,112 @@ function DecisionGrade({ grade }) {
     );
 }
 
+function RecoveryOptions({ inc, onResolve, onClose, pending, setPending }) {
+    const [selectedAction, setSelectedAction] = useState(null);
+    const [error, setError] = useState(null);
+    const selected = inc.options.find((opt) => opt.action === selectedAction && opt.feasible !== false);
+    const formId = `recovery-${inc.id}`;
+
+    async function commit(event) {
+        event.preventDefault();
+        if (!selected || pending) return;
+        setPending(true);
+        setError(null);
+        try {
+            const result = await onResolve(inc.id, selected.action);
+            if (result?.ok === false) {
+                setError(result.reason || "This option is no longer available. Review the updated choices.");
+            } else {
+                onClose();
+            }
+        } catch (failure) {
+            setError(failure?.message || "Could not send the decision. Try again.");
+        } finally {
+            setPending(false);
+        }
+    }
+
+    return (
+        <form id={formId} onSubmit={commit} className="mt-3 border border-white/10 bg-white/[0.025] p-3">
+            <fieldset disabled={pending}>
+                <legend className="font-azeret text-sm t-info">{inc.requires_aircraft_decision ? "Cancellation review" : "Recovery options"}</legend>
+                <p className="mt-1 text-xs t-sec">
+                    Compare the action cost, crew fatigue and passenger impact before committing.
+                    {inc.options.some((opt) => opt.action === "cancel") && " Final cancellation cost can include passenger care and compensation."}
+                </p>
+                <div className="mt-3 grid gap-2 lg:grid-cols-2 2xl:grid-cols-3">
+                    {inc.options.map((opt) => {
+                        const unavailable = opt.feasible === false;
+                        const active = selected?.action === opt.action;
+                        return (
+                            <label
+                                key={opt.action}
+                                className={`flex flex-col gap-2 border p-3 ${active ? "border-[var(--status-info)] bg-[var(--status-info)]/10" : "border-white/10"} ${unavailable ? "cursor-not-allowed" : "cursor-pointer hover:bg-white/5"}`}
+                            >
+                                <span className="flex items-start gap-2">
+                                    <input
+                                        type="radio"
+                                        name={formId}
+                                        value={opt.action}
+                                        disabled={unavailable}
+                                        checked={active}
+                                        data-testid={`inc-act-${inc.id}-${opt.action}`}
+                                        onChange={() => {
+                                            setSelectedAction(opt.action);
+                                            setError(null);
+                                        }}
+                                        className="mt-0.5 p-0 accent-[var(--status-info)]"
+                                    />
+                                    <span className={`text-sm font-semibold ${unavailable ? "t-sec" : ""}`}>{opt.label}</span>
+                                </span>
+                                {unavailable ? (
+                                    <span className="text-xs t-warn" data-testid={`inc-infeasible-${inc.id}-${opt.action}`}>
+                                        Unavailable · {opt.reason || "Operational constraints prevent this action."}
+                                    </span>
+                                ) : (
+                                    <>
+                                        {opt.detail && <span className="text-xs t-sec">{opt.detail}</span>}
+                                        <span className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-white/10 pt-2 font-mono-jb text-xs">
+                                            <span className="t-info">${(opt.cost_usd ?? 0).toLocaleString("en-US")} action cost</span>
+                                            {opt.fatigue > 0 && <span className="t-warn">+{opt.fatigue} fatigue index</span>}
+                                            {opt.pax_disrupt && opt.action !== "cancel" && <span className="t-warn">Passenger disruption</span>}
+                                        </span>
+                                    </>
+                                )}
+                            </label>
+                        );
+                    })}
+                </div>
+            </fieldset>
+            {error && <p className="mt-2 text-xs t-crit" role="alert">{error}</p>}
+            <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                    type="submit"
+                    className={`btn ${selected?.action === "cancel" ? "btn-danger" : "btn-primary"}`}
+                    disabled={!selected || pending}
+                    data-testid={`inc-commit-${inc.id}`}
+                >
+                    {pending ? "Sending decision…" : selected ? `Commit · ${selected.label}` : "Commit decision"}
+                </button>
+                <button type="button" className="btn" disabled={pending} onClick={onClose} data-testid={`inc-cancel-${inc.id}`}>
+                    Close review
+                </button>
+            </div>
+        </form>
+    );
+}
+
 function IncidentCard({ inc, state, onResolve, onAskAdvisor, onOpenAircraftControl }) {
     const [picking, setPicking] = useState(false);
+    const [pending, setPending] = useState(false);
+    const reviewButton = useRef(null);
     const tone =
         inc.severity === "major"
             ? "border-l-[var(--status-critical)]"
             : "border-l-[var(--status-info)]";
     const flight = state.flights.find((f) => f.id === inc.flight_id);
     const toEscalation = minutesToEscalation(inc, state);
+    const exerciseIncident = inc.id === state.first_recovery?.incident_id;
     return (
         <div className={`border-b border-white/[0.06] border-l-4 ${tone} px-4 py-3`} data-testid={`incident-${inc.id}`}>
             <div className="flex items-center gap-3 flex-wrap">
@@ -198,8 +298,9 @@ function IncidentCard({ inc, state, onResolve, onAskAdvisor, onOpenAircraftContr
             {inc.decision_grade && <DecisionGrade grade={inc.decision_grade} />}
             {inc.status === "open" && inc.requires_aircraft_decision && (
                 <div className="mt-2 font-mono-jb text-xs t-crit" data-testid={`aircraft-decision-hint-${inc.id}`}>
-                    ⛔ GROUNDED — not MEL-deferrable. Reassign a real tail via AIRCRAFT CONTROL, or cancel below.
-                    The clock continues. Only this tail's affected rotation is held until you recover or cancel it.
+                    {exerciseIncident
+                        ? "Tail grounded. Assign a serviceable replacement or cancel the affected sectors to resume the exercise clock."
+                        : "Tail grounded and unavailable for MEL deferral. Compare serviceable replacements, review cancellation, or let the clock run while Maintenance works."}
                 </div>
             )}
             {inc.status === "open" && (
@@ -210,68 +311,40 @@ function IncidentCard({ inc, state, onResolve, onAskAdvisor, onOpenAircraftContr
                             className="btn btn-primary"
                             onClick={onOpenAircraftControl}
                         >
-                            ▸ AIRCRAFT CONTROL
+                            Compare replacement tails
                         </button>
                     )}
-                    {!picking && (
-                        <>
-                            <button
-                                data-testid={`inc-pick-${inc.id}`}
-                                className="btn btn-primary"
-                                onClick={() => setPicking(true)}
-                            >
-                                ▸ DECIDE
-                            </button>
-                            <button
-                                data-testid={`inc-advisor-${inc.id}`}
-                                className="btn"
-                                onClick={() => onAskAdvisor(inc.id)}
-                            >
-                                ASK ADVISOR
-                            </button>
-                        </>
-                    )}
-                    {picking &&
-                        inc.options.map((opt) => {
-                            const infeasible = opt.feasible === false;
-                            return (
-                                <button
-                                    key={opt.action}
-                                    data-testid={`inc-act-${inc.id}-${opt.action}`}
-                                    className={`btn ${infeasible ? "opacity-40 cursor-not-allowed" : opt.action === "cancel" ? "btn-danger" : opt.action === "delay" ? "btn-warn" : "btn-primary"}`}
-                                    disabled={infeasible}
-                                    onClick={() => {
-                                        setPicking(false);
-                                        onResolve(inc.id, opt.action);
-                                    }}
-                                    title={infeasible ? opt.reason : `Cost $${opt.cost_usd.toLocaleString()}, OTP hit ${opt.otp_hit ?? 0}`}
-                                >
-                                    {opt.label}
-                                    {opt.detail && !infeasible && (
-                                        <span className="t-info ml-2">{opt.detail}</span>
-                                    )}
-                                    <span className="t-muted ml-2">${opt.cost_usd.toLocaleString()}</span>
-                                </button>
-                            );
-                        })}
-                    {picking &&
-                        inc.options
-                            .filter((o) => o.feasible === false)
-                            .map((o) => (
-                                <div
-                                    key={`${o.action}-reason`}
-                                    className="w-full font-mono-jb text-[10px] t-muted"
-                                    data-testid={`inc-infeasible-${inc.id}-${o.action}`}
-                                >
-                                    ✕ {o.label}: {o.reason}
-                                </div>
-                            ))}
-                    {picking && (
-                        <button className="btn" onClick={() => setPicking(false)} data-testid={`inc-cancel-${inc.id}`}>
-                            CANCEL
-                        </button>
-                    )}
+                    <button
+                        ref={reviewButton}
+                        data-testid={`inc-pick-${inc.id}`}
+                        className={`btn ${inc.requires_aircraft_decision ? "" : "btn-primary"}`}
+                        onClick={() => setPicking((open) => !open)}
+                        aria-expanded={picking}
+                        aria-controls={picking ? `recovery-${inc.id}` : undefined}
+                        disabled={pending}
+                    >
+                        {inc.requires_aircraft_decision ? "Review cancellation" : "Compare recovery options"}
+                    </button>
+                    <button
+                        data-testid={`inc-advisor-${inc.id}`}
+                        className="btn"
+                        onClick={() => onAskAdvisor(inc.id)}
+                    >
+                        ASK ADVISOR
+                    </button>
                 </div>
+            )}
+            {inc.status === "open" && picking && (
+                <RecoveryOptions
+                    inc={inc}
+                    onResolve={onResolve}
+                    onClose={() => {
+                        setPicking(false);
+                        reviewButton.current?.focus();
+                    }}
+                    pending={pending}
+                    setPending={setPending}
+                />
             )}
         </div>
     );

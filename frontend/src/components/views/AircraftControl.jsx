@@ -199,15 +199,17 @@ export default function AircraftControl({ state, onChanged }) {
                         {t}
                     </button>
                 ))}
-                <button
-                    data-testid="rtz-toggle"
-                    className={`btn ${rtzMode ? "btn-primary" : ""}`}
-                    style={!rtzMode ? { borderColor: "var(--status-critical)" } : undefined}
-                    onClick={toggleRtzMode}
-                    title="Pre-emptively cancel a block of pairings to resync the fleet, trading guaranteed cancellation cost for stopping a worse reactionary-delay cascade."
-                >
-                    {rtzMode ? "✕ CANCEL RESET" : "⚠ RESET TO ZERO"}
-                </button>
+                {!state.first_recovery && (
+                    <button
+                        data-testid="rtz-toggle"
+                        className={`btn ${rtzMode ? "btn-primary" : ""}`}
+                        style={!rtzMode ? { borderColor: "var(--status-critical)" } : undefined}
+                        onClick={toggleRtzMode}
+                        title="Pre-emptively cancel a block of pairings to resync the fleet, trading guaranteed cancellation cost for stopping a worse reactionary-delay cascade."
+                    >
+                        {rtzMode ? "✕ CANCEL RESET" : "⚠ RESET TO ZERO"}
+                    </button>
+                )}
             </div>
 
             {rtzMode && (

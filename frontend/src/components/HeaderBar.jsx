@@ -37,9 +37,11 @@ export default function HeaderBar({
     onTogglePlay,
     onChangeSpeed,
     groundedDecisionCount,
+    recovery,
 }) {
     if (!state) return null;
     const k = state.kpis;
+    const recoveryPaused = recovery?.status === "open";
     const otpTone = k.otp_pct >= 85 ? "good" : k.otp_pct >= 70 ? "warn" : "crit";
     // Completion factor is a separate number from OTP: a cancelled sector is
     // not a late sector. Real carriers live in the high nineties.
@@ -67,7 +69,9 @@ export default function HeaderBar({
                 label="ZULU CLOCK"
                 value={fmtClock(state.clock)}
                 sub={
-                    groundedDecisionCount
+                    recoveryPaused
+                        ? "AOG EXERCISE PAUSED"
+                        : groundedDecisionCount
                         ? `⛔ ${groundedDecisionCount} AOG RESPONSE${groundedDecisionCount > 1 ? "S" : ""} OPEN`
                         : playing
                           ? `▶ PLAY ${["", "1×", "2×", "5×", "15×"][speed] || ""}`
@@ -112,14 +116,14 @@ export default function HeaderBar({
                     <>
                         {groundedDecisionCount > 0 && (
                             <span className="badge t-crit" data-testid="aog-pressure-badge">
-                                ⛔ AOG PRESSURE — CLOCK RUNNING
+                                {recoveryPaused ? "⛔ AOG EXERCISE — CLOCK PAUSED" : "⛔ AOG PRESSURE — CLOCK RUNNING"}
                             </span>
                         )}
                         <button
                             data-testid="speed-down-btn"
                             className="btn"
                             onClick={() => onChangeSpeed(Math.max(1, speed - 1))}
-                            disabled={speed <= 1}
+                            disabled={recoveryPaused || speed <= 1}
                             title="Slower"
                             aria-label="Decrease simulation speed"
                         >
@@ -129,6 +133,7 @@ export default function HeaderBar({
                             data-testid="play-pause-btn"
                             className={`btn ${playing ? "btn-warn" : "btn-ok"}`}
                             onClick={onTogglePlay}
+                            disabled={recoveryPaused}
                             aria-pressed={playing}
                         >
                             {playing ? "⏸ PAUSE" : "▶ PLAY"}
@@ -138,7 +143,7 @@ export default function HeaderBar({
                             data-testid="speed-up-btn"
                             className="btn"
                             onClick={() => onChangeSpeed(Math.min(4, speed + 1))}
-                            disabled={speed >= 4}
+                            disabled={recoveryPaused || speed >= 4}
                             title="Faster"
                             aria-label="Increase simulation speed"
                         >
@@ -155,6 +160,7 @@ export default function HeaderBar({
                                     key={s.id}
                                     data-testid={`speed-${s.id}`}
                                     onClick={() => onChangeSpeed(s.id)}
+                                    disabled={recoveryPaused}
                                     aria-pressed={speed === s.id}
                                     aria-label={`Set speed to ${s.label}`}
                                     className={`font-mono-jb uppercase text-[11px] tracking-widest px-3 py-2 border-r border-white/10 last:border-r-0 focus-ring-inset cursor-pointer ${
@@ -171,7 +177,7 @@ export default function HeaderBar({
                             data-testid="tick-15-btn"
                             className="btn"
                             onClick={() => onTick(15)}
-                            disabled={ticking}
+                            disabled={recoveryPaused || ticking}
                         >
                             +15M
                             <span className="t-muted ml-2" aria-hidden="true">[</span>
@@ -180,7 +186,7 @@ export default function HeaderBar({
                             data-testid="tick-30-btn"
                             className="btn"
                             onClick={() => onTick(30)}
-                            disabled={ticking}
+                            disabled={recoveryPaused || ticking}
                         >
                             +30M
                             <span className="t-muted ml-2" aria-hidden="true">]</span>
@@ -189,7 +195,7 @@ export default function HeaderBar({
                             data-testid="tick-60-btn"
                             className="btn"
                             onClick={() => onTick(60)}
-                            disabled={ticking}
+                            disabled={recoveryPaused || ticking}
                         >
                             +60M
                         </button>
@@ -197,17 +203,15 @@ export default function HeaderBar({
                             data-testid="restart-day-btn"
                             className="btn btn-warn"
                             onClick={onRestartDay}
-                            title="Restart current day, keep roster"
+                            title={recovery ? "Reset the recovery exercise" : "Restart current day, keep roster"}
                         >
-                            ↺ RESTART DAY
+                            {recovery ? "↺ RETRY SCENARIO" : "↺ RESTART DAY"}
                         </button>
-                        <button
-                            data-testid="end-day-btn"
-                            className="btn btn-warn"
-                            onClick={onEndDay}
-                        >
-                            END DAY
-                        </button>
+                        {!recovery && (
+                            <button data-testid="end-day-btn" className="btn btn-warn" onClick={onEndDay}>
+                                END DAY
+                            </button>
+                        )}
                     </>
                 )}
                 {state.phase === "DEBRIEF" && (
